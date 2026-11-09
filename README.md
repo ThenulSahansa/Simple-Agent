@@ -1,6 +1,6 @@
 # Simple Agent
 
-Simple Agent is a terminal-based AI coding assistant powered by the Groq API. It can inspect and edit files in the current working directory, run Python files and shell commands, search the web, read web pages, and manage desktop applications.
+OpenAgent is a terminal-based AI coding assistant powered by the Groq API. It can inspect and edit files in the current working directory, run Python files and shell commands, search the web, read web pages, and manage desktop applications.
 
 ## Features
 
@@ -13,6 +13,7 @@ Simple Agent is a terminal-based AI coding assistant powered by the Groq API. It
 - Configurable tool-call and response-token limits in `agent.py`
 - Reusable specialist subagents through `subagent_creator.py`
 - Pre-execution plans saved under a request-specific `Brain` folder
+- Animated OpenAgent startup splash with EMO-like display eyes, Matrix-style name reveal, and wink
 
 ## Requirements
 
@@ -82,6 +83,10 @@ Before executing tools, the agent creates a Markdown plan based on the
 `MAX_TOOL_ROUNDS` budget, available tools, and recommended subagent count. The
 plan is saved as `Brain/<request>/Plan.MD` (with a timestamp suffix if the
 same request has already been run), then supplied to the execution agent.
+
+Web search results are capped at 1,800 characters and webpage results at 3,000
+characters to keep multi-step requests within the model's context and TPM
+limits.
 
 ## Available tools
 
