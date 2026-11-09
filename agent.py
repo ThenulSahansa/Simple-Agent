@@ -1,15 +1,21 @@
 import json
 import os
 import re
+import time
 from datetime import datetime
 from groq import BadRequestError, Groq, RateLimitError
 import dotenv
 from tools import Tools
 from rich.console import Console
+from rich.align import Align
 from rich.markdown import Markdown
 from rich.panel import Panel
+from rich.live import Live
+from rich.text import Text
 
 console = Console()
+AGENT_NAME = "OpenAgent"
+AGENT_TAGLINE = "Open intelligence. Focused results."
 
 tool_schema = [
     {
@@ -271,8 +277,8 @@ tool_schema = [
 tools = Tools()
 MODEL = "openai/gpt-oss-20b"
 MAX_TOOL_ROUNDS = 15
-MAX_OUTPUT_TOKENS = 1024
-PLAN_MAX_OUTPUT_TOKENS = 2048
+MAX_OUTPUT_TOKENS = 768
+PLAN_MAX_OUTPUT_TOKENS = 1024
 
 SYSTEM_PROMPT = """
 You are an AI coding agent. Inspect relevant files, make focused changes, and
@@ -351,6 +357,70 @@ Return Markdown only with these headings:
 
 def normalize_tool_name(name):
     return name.split("<|", 1)[0]
+
+def startup_splash():
+    """Draw expressive EMO-like display eyes, then reveal the name."""
+    matrix_symbols = "01ア2イ34ウ56エ7オ8<>[9]0{}anfkepwtmmwerp#werffer$trw%&sfr"
+    face_width = 31
+
+    def robot_logo(wink=False):
+        left_eye_middle = "│  ━  │" if wink else "│  ◉  │"
+        return [
+            f"╭{'─' * face_width}╮",
+            f"│{' ' * face_width}│",
+            f"│     ╭──────╮   ╭──────╮     │",
+            f"│     │      │   │      │     │",
+            f"│     {left_eye_middle}   │  ◉  │     │",
+            f"│     │      │   │      │     │",
+            f"│     ╰──────╯   ╰──────╯     │",
+            f"│{' ' * face_width}│",
+            f"│{' ' * 8}╭──────────────╮{' ' * 7}│",
+            f"│{' ' * 8}╰──────────────╯{' ' * 7}│",
+            f"╰{'─' * face_width}╯",
+        ]
+
+    def render(frame, visible_letters=0, wink=False):
+        content = Text()
+        for row, line in enumerate(robot_logo(wink)):
+            eye_style = "bold bright_blue" if 2 <= row <= 6 else "bright_cyan"
+            content.append(line + "\n", style=eye_style)
+        for index, character in enumerate(AGENT_NAME):
+            if character == " " or index < visible_letters:
+                content.append(character, style="bold bright_white")
+            else:
+                symbol = matrix_symbols[(frame + index * 3) % len(matrix_symbols)]
+                content.append(symbol, style="bright_green")
+        content.append(f"\n\n{AGENT_TAGLINE}", style="italic bright_magenta")
+        content.append("\n\nInitializing neural workspace", style="cyan")
+        content.append("." * (frame % 4), style="cyan")
+        return Panel(
+            Align.center(content),
+            title=f"[bold bright_cyan]{AGENT_NAME}[/]",
+            subtitle="[grey58]terminal intelligence[/]",
+            border_style="bright_blue",
+            padding=(1, 2),
+        )
+
+    with Live(
+        render(0),
+        console=console,
+        refresh_per_second=16,
+        transient=True,
+    ) as live:
+        frame = 0
+        for visible_letters in range(len(AGENT_NAME) + 1):
+            for _ in range(3):
+                live.update(render(frame, visible_letters))
+                time.sleep(0.06)
+                frame += 1
+        for _ in range(4):
+            live.update(render(frame, len(AGENT_NAME), wink=True))
+            time.sleep(0.09)
+            frame += 1
+        for _ in range(3):
+            live.update(render(frame, len(AGENT_NAME)))
+            time.sleep(0.09)
+            frame += 1
 
 def execute_tool_call(tool_call):
     name = normalize_tool_name(tool_call.function.name or "")
@@ -603,11 +673,12 @@ def main():
     dotenv.load_dotenv()
     client = Groq()
 
+    startup_splash()
     console.print(
         Panel(
-            "[bold green]AI coding agent ready[/]\n"
+            f"[bold green]{AGENT_NAME} ready[/]\n"
             "Type [bold]exit[/] or [bold]quit[/] to stop.",
-            title="Agent",
+            title=AGENT_NAME,
             border_style="green",
         )
     )
