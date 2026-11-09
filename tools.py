@@ -21,7 +21,8 @@ except ImportError:
 
 MAX_CHARS = 10000
 MAX_SEARCH_RESULTS = 5
-MAX_SEARCH_OUTPUT_CHARS = 3500
+MAX_SEARCH_OUTPUT_CHARS = 1800
+MAX_WEB_CONTENT_CHARS = 3000
 
 class Tools():
     def __init__(self):
@@ -342,7 +343,8 @@ class Tools():
         Inputs:
             url: An HTTP or HTTPS URL to fetch.
         Output:
-            The webpage's HTML source, truncated at MAX_CHARS when necessary.
+            The webpage's HTML source, truncated at
+            MAX_WEB_CONTENT_CHARS when necessary.
             Returns an error message for invalid URLs or failed requests.
         """
         if not isinstance(url, str) or not url.strip():
@@ -362,17 +364,20 @@ class Tools():
                 cafile=certifi.where() if certifi else None
             )
             with urlopen(request, timeout=15, context=ssl_context) as response:
-                content = response.read(MAX_CHARS + 1).decode(
+                content = response.read(MAX_WEB_CONTENT_CHARS + 1).decode(
                     response.headers.get_content_charset() or "utf-8",
                     errors="replace",
                 )
         except Exception as error:
             return f"Error reading URL {url.strip()}: {error}"
 
-        if len(content) > MAX_CHARS:
+        if len(content) > MAX_WEB_CONTENT_CHARS:
             return (
-                content[:MAX_CHARS]
-                + f"\n...URL content truncated at {MAX_CHARS} characters"
+                content[:MAX_WEB_CONTENT_CHARS]
+                + (
+                    f"\n...URL content truncated at "
+                    f"{MAX_WEB_CONTENT_CHARS} characters"
+                )
             )
         return content
 
