@@ -1,17 +1,13 @@
 import json
 import os
 import re
-import time
 from datetime import datetime
 from groq import BadRequestError, Groq, RateLimitError
 import dotenv
-from tools import Tools
+from tools import Tools, load_project_instructions
 from rich.console import Console
-from rich.align import Align
 from rich.markdown import Markdown
 from rich.panel import Panel
-from rich.live import Live
-from rich.text import Text
 
 console = Console()
 AGENT_NAME = "OpenAgent"
@@ -37,7 +33,7 @@ tool_schema = [
                     "model": {
                         "type": "string",
                         "description": "Optional model name.",
-                        "default": "openai/gpt-oss-20b",
+                        "default": "qwen/qwen3.8-27b",
                     },
                     "max_tokens": {
                         "type": "integer",
@@ -55,25 +51,17 @@ tool_schema = [
         "function": {
             "name": "get_files_info",
             "description": (
-                "List files and directories. Relative paths use the working "
-                "directory; absolute paths can inspect other local folders."
+                "List files and directories. Relative paths use the current "
+                "process directory; absolute paths can inspect any local folder."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "working_directory": {
-                        "type": "string",
-                        "description": "The current working directory.",
-                    },
                     "directory": {
                         "type": "string",
-                        "description": (
-                            "A relative or absolute directory path. Defaults "
-                            "to the working directory."
-                        ),
+                        "description": "A relative or absolute directory path.",
                     },
                 },
-                "required": ["working_directory"],
             },
         },
     },
@@ -81,20 +69,16 @@ tool_schema = [
         "type": "function",
         "function": {
             "name": "get_file_content",
-            "description": "Read the contents of a file in the working directory.",
+            "description": "Read the contents of a local file.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "working_directory": {
-                        "type": "string",
-                        "description": "The current working directory.",
-                    },
                     "file_path": {
                         "type": "string",
                         "description": "The path of the file to read.",
                     },
                 },
-                "required": ["working_directory", "file_path"],
+                "required": ["file_path"],
             },
         },
     },
@@ -106,10 +90,6 @@ tool_schema = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "working_directory": {
-                        "type": "string",
-                        "description": "The current working directory.",
-                    },
                     "file_path": {
                         "type": "string",
                         "description": "The path of the file to write.",
@@ -119,7 +99,7 @@ tool_schema = [
                         "description": "The text to write to the file.",
                     },
                 },
-                "required": ["working_directory", "file_path", "content"],
+                "required": ["file_path", "content"],
             },
         },
     },
@@ -148,16 +128,12 @@ tool_schema = [
         "function": {
             "name": "run_python_files",
             "description": (
-                "Run a Python file from the working directory with optional "
+                "Run a local Python file with optional "
                 "string arguments."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "working_directory": {
-                        "type": "string",
-                        "description": "The current working directory.",
-                    },
                     "file_path": {
                         "type": "string",
                         "description": "The path of the Python file to run.",
@@ -171,7 +147,7 @@ tool_schema = [
                         "default": [],
                     },
                 },
-                "required": ["working_directory", "file_path"],
+                "required": ["file_path"],
             },
         },
     },
@@ -272,23 +248,82 @@ tool_schema = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "apply_patch",
+            "description": "Apply a unified Git patch to make a focused code change.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "patch": {
+                        "type": "string",
+                        "description": "A complete unified Git patch.",
+                    },
+                },
+                "required": ["patch"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_status",
+            "description": "Show changed files in the current Git workspace.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_diff",
+            "description": "Show the current unstaged Git diff.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_validation",
+            "description": "Run the project's tests, lint, or build command after changes.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The validation command to run.",
+                    },
+                },
+                "required": ["command"],
+            },
+        },
+    },
 ]
 
+AVAILABLE_TOOL_NAMES = tuple(
+    tool["function"]["name"] for tool in tool_schema
+)
+
 tools = Tools()
-MODEL = "openai/gpt-oss-20b"
+MODEL = "qwen/qwen3.8-27b"
 MAX_TOOL_ROUNDS = 15
 MAX_OUTPUT_TOKENS = 768
 PLAN_MAX_OUTPUT_TOKENS = 1024
 
-SYSTEM_PROMPT = """
+SYSTEM_PROMPT = f"""
 You are an AI coding agent. Inspect relevant files, make focused changes, and
-validate them. Use the working directory for file operations and never claim
-success unless a tool confirms it.
+validate them. Use relative paths from the current process directory or
+absolute paths. Never claim success unless a tool confirms it. Before using a
+tool that can modify files, execute code, run commands, or affect applications,
+explain that the user will be asked for permission.
 
 Available tools:
-Use get_files_info with absolute paths when inspecting folders outside the
-project. Use find_application before open_application when the executable path
-is unknown. Use search_tool for web searches and url_reader for webpage contents.
+You may call only these exact tool names: {", ".join(AVAILABLE_TOOL_NAMES)}.
+Never invent aliases or descriptive names such as open_notepad_and_type.
+Use find_application before open_application when the executable path is
+unknown. Use search_tool for web searches and url_reader for webpage contents.
+Use apply_patch for edits whenever possible. Inspect git_status and git_diff
+around changes. After modifying files, use run_validation before finishing.
 Use valid JSON tool arguments with escaped strings. Explain errors clearly.
 """
 
@@ -298,7 +333,7 @@ def plan_directory_name(user_message):
     directory_name = re.sub(r"\s+", " ", directory_name).strip().rstrip(".")
     return (directory_name or "unnamed-request")[:120]
 
-def create_plan(client, user_message, working_directory, model=MODEL):
+def create_plan(client, user_message, model=MODEL):
     """Create and persist a Markdown execution plan before using any tools."""
     planning_prompt = f"""
 Create an execution plan for this coding-agent request:
@@ -338,7 +373,7 @@ Return Markdown only with these headings:
         raise RuntimeError("Planning response was empty.")
 
     brain_directory = os.path.join(
-        working_directory,
+        os.getcwd(),
         "Brain",
         plan_directory_name(user_message),
     )
@@ -358,69 +393,31 @@ Return Markdown only with these headings:
 def normalize_tool_name(name):
     return name.split("<|", 1)[0]
 
+
+def is_tool_validation_error(error):
+    """Return whether the provider rejected an unknown or malformed tool call."""
+    error_text = str(error).lower()
+    return (
+        "not in request.tools" in error_text
+        or "tool_use_failed" in error_text
+        or "parse tool call arguments" in error_text
+    )
+
 def startup_splash():
-    """Draw expressive EMO-like display eyes, then reveal the name."""
-    matrix_symbols = "01ア2イ34ウ56エ7オ8<>[9]0{}anfkepwtmmwerp#werffer$trw%&sfr"
-    face_width = 31
-
-    def robot_logo(wink=False):
-        left_eye_middle = "│  ━  │" if wink else "│  ◉  │"
-        return [
-            f"╭{'─' * face_width}╮",
-            f"│{' ' * face_width}│",
-            f"│     ╭──────╮   ╭──────╮     │",
-            f"│     │      │   │      │     │",
-            f"│     {left_eye_middle}   │  ◉  │     │",
-            f"│     │      │   │      │     │",
-            f"│     ╰──────╯   ╰──────╯     │",
-            f"│{' ' * face_width}│",
-            f"│{' ' * 8}╭──────────────╮{' ' * 7}│",
-            f"│{' ' * 8}╰──────────────╯{' ' * 7}│",
-            f"╰{'─' * face_width}╯",
-        ]
-
-    def render(frame, visible_letters=0, wink=False):
-        content = Text()
-        for row, line in enumerate(robot_logo(wink)):
-            eye_style = "bold bright_blue" if 2 <= row <= 6 else "bright_cyan"
-            content.append(line + "\n", style=eye_style)
-        for index, character in enumerate(AGENT_NAME):
-            if character == " " or index < visible_letters:
-                content.append(character, style="bold bright_white")
-            else:
-                symbol = matrix_symbols[(frame + index * 3) % len(matrix_symbols)]
-                content.append(symbol, style="bright_green")
-        content.append(f"\n\n{AGENT_TAGLINE}", style="italic bright_magenta")
-        content.append("\n\nInitializing neural workspace", style="cyan")
-        content.append("." * (frame % 4), style="cyan")
-        return Panel(
-            Align.center(content),
-            title=f"[bold bright_cyan]{AGENT_NAME}[/]",
-            subtitle="[grey58]terminal intelligence[/]",
-            border_style="bright_blue",
-            padding=(1, 2),
-        )
-
-    with Live(
-        render(0),
-        console=console,
-        refresh_per_second=16,
-        transient=True,
-    ) as live:
-        frame = 0
-        for visible_letters in range(len(AGENT_NAME) + 1):
-            for _ in range(3):
-                live.update(render(frame, visible_letters))
-                time.sleep(0.06)
-                frame += 1
-        for _ in range(4):
-            live.update(render(frame, len(AGENT_NAME), wink=True))
-            time.sleep(0.09)
-            frame += 1
-        for _ in range(3):
-            live.update(render(frame, len(AGENT_NAME)))
-            time.sleep(0.09)
-            frame += 1
+    """Display the static OpenAgent banner at the start of the session."""
+    console.print(
+        "[bold bright_cyan]"
+        "   ____                  _                    _   \n"
+        "  / __ \\ _ __   ___ _ __ | |_  __ _  __ _  ___| |_ \n"
+        " | |  | | '_ \\ / _ \\ '_ \\| __|/ _` |/ _` |/ _ \\ __|\n"
+        " | |__| | |_) |  __/ | | | |_| (_| | (_| |  __/ |_ \n"
+        "  \\____/| .__/ \\___|_| |_|\\__|\\__,_|\\__, |\\___|\\__|\n"
+        "        | |                          __/ |         \n"
+        "        |_|                         |___/          "
+        "[/]\n"
+        f"[bold bright_white]{AGENT_NAME}[/]\n"
+        f"[italic bright_magenta]{AGENT_TAGLINE}[/]\n"
+    )
 
 def execute_tool_call(tool_call):
     name = normalize_tool_name(tool_call.function.name or "")
@@ -444,6 +441,10 @@ def execute_tool_call(tool_call):
         "url_reader": tools.url_reader,
         "open_application": tools.open_application,
         "close_application": tools.close_application,
+        "apply_patch": tools.apply_patch,
+        "git_status": tools.git_status,
+        "git_diff": tools.git_diff,
+        "run_validation": tools.run_validation,
     }
 
     selected_tool = available_tools.get(name)
@@ -530,6 +531,7 @@ def request_completion(
         return client.chat.completions.create(**request)
 
 def recover_tool_call(client, messages, model):
+    available_names = ", ".join(AVAILABLE_TOOL_NAMES)
     recovery_messages = messages + [
         {
             "role": "user",
@@ -537,7 +539,9 @@ def recover_tool_call(client, messages, model):
                 "The previous tool call was malformed. Return exactly one JSON "
                 "object with this shape and no markdown: "
                 '{"name":"tool_name","arguments":{...}}. '
-                "Use one of the available tools and valid JSON string values. "
+                f"The only valid tool names are: {available_names}. "
+                "Do not invent a tool name or use XML tool-call syntax. "
+                "Use valid JSON string values. "
                 "Do not explain anything."
             ),
         }
@@ -561,6 +565,12 @@ def recover_tool_call(client, messages, model):
         or not isinstance(recovered_call.get("arguments"), dict)
     ):
         return "Error: recovery response did not contain a valid tool action."
+    recovered_name = normalize_tool_name(recovered_call["name"])
+    if recovered_name not in AVAILABLE_TOOL_NAMES:
+        return (
+            "Error: recovery selected unavailable tool "
+            f"{recovered_name!r}. Available tools: {available_names}"
+        )
 
     return type(
         "RecoveredToolCall",
@@ -571,15 +581,21 @@ def recover_tool_call(client, messages, model):
                 "RecoveredFunction",
                 (),
                 {
-                    "name": recovered_call["name"],
+                    "name": recovered_name,
                     "arguments": json.dumps(recovered_call["arguments"]),
                 },
             )()
         },
     )()
 
-def run_agent(client, user_message, working_directory, model=MODEL):
-    plan, plan_path = create_plan(client, user_message, working_directory, model)
+def run_agent(client, user_message, model=MODEL):
+    tools.begin_request()
+    invalid_tool_retries = 0
+    plan, plan_path = create_plan(client, user_message, model)
+    project_instructions = load_project_instructions()
+    instruction_context = (
+        f"\n\n{project_instructions}" if project_instructions else ""
+    )
     messages = [
         {
             "role": "system",
@@ -587,13 +603,12 @@ def run_agent(client, user_message, working_directory, model=MODEL):
                 f"{SYSTEM_PROMPT}\n\n"
                 "An execution plan was created before tool use. Follow it, "
                 "stay within the stated tool budget, and report deviations.\n"
-                f"Plan file: {plan_path}\n\n{plan}"
+                f"Plan file: {plan_path}\n\n{plan}{instruction_context}"
             ),
         },
         {
             "role": "user",
             "content": (
-                f"Working directory: {working_directory}\n\n"
                 f"User request: {user_message}"
             ),
         },
@@ -612,8 +627,28 @@ def run_agent(client, user_message, working_directory, model=MODEL):
             )
         except BadRequestError as error:
             error_text = str(error)
-            if "parse tool call arguments" not in error_text:
+            if not is_tool_validation_error(error):
                 raise
+
+            if "not in request.tools" in error_text.lower():
+                invalid_tool_retries += 1
+                if invalid_tool_retries > 2:
+                    return (
+                        "Error: the model repeatedly selected an unavailable "
+                        f"tool. Available tools: {', '.join(AVAILABLE_TOOL_NAMES)}"
+                    )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your last tool selection was rejected because the "
+                            "tool name is not registered. Do not emit XML "
+                            "tool-call syntax. Select exactly one tool from this "
+                            f"allowlist: {', '.join(AVAILABLE_TOOL_NAMES)}."
+                        ),
+                    }
+                )
+                continue
 
             recovered_call = recover_tool_call(client, messages, model)
             if isinstance(recovered_call, str):
@@ -650,6 +685,18 @@ def run_agent(client, user_message, working_directory, model=MODEL):
         messages.append(assistant_message(response_message))
 
         if not response_message.tool_calls:
+            if tools.has_mutations and not tools.validation_completed:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Files were modified but validation has not run. "
+                            "Use run_validation with the narrowest appropriate "
+                            "test, lint, or syntax-check command before finishing."
+                        ),
+                    }
+                )
+                continue
             return response_message.content or "The model returned an empty response."
 
         console.print(
@@ -696,7 +743,7 @@ def main():
             continue
 
         try:
-            answer = run_agent(client, user_message, os.getcwd())
+            answer = run_agent(client, user_message)
             console.print(
                 Panel(
                     Markdown(answer),

@@ -2,6 +2,8 @@ import os
 import shutil
 import ssl
 import subprocess
+import tempfile
+from pathlib import Path
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
@@ -23,9 +25,75 @@ MAX_CHARS = 10000
 MAX_SEARCH_RESULTS = 5
 MAX_SEARCH_OUTPUT_CHARS = 1800
 MAX_WEB_CONTENT_CHARS = 3000
+MAX_COMMAND_OUTPUT_CHARS = 12000
+MAX_INSTRUCTION_BYTES = 32768
+
+
+class WorkspacePolicy:
+    """Keep local file and command operations inside an explicit workspace."""
+
+    def __init__(self, root=None, mode=None):
+        self.root = Path(root or os.getcwd()).resolve()
+        self.mode = mode or os.environ.get("OPENAGENT_SANDBOX", "workspace_write")
+        if self.mode not in {"read_only", "workspace_write", "full_access"}:
+            raise ValueError(
+                "OPENAGENT_SANDBOX must be read_only, workspace_write, or full_access"
+            )
+
+    def resolve(self, path):
+        candidate = Path(path)
+        if not candidate.is_absolute():
+            candidate = self.root / candidate
+        return candidate.resolve()
+
+    def check_path(self, path, *, write=False):
+        resolved = self.resolve(path)
+        if write and self.mode == "read_only":
+            raise PermissionError("workspace is read-only")
+        if self.mode != "full_access":
+            try:
+                resolved.relative_to(self.root)
+            except ValueError as error:
+                raise PermissionError(
+                    f"path is outside the workspace: {resolved}"
+                ) from error
+        return resolved
+
+    def check_command(self, command):
+        if self.mode == "full_access":
+            return
+        lowered = command.lower()
+        if any(token in lowered for token in ("del ", "erase ", "rmdir ", "format ")):
+            raise PermissionError("potentially destructive command blocked by workspace policy")
+
+
+def load_project_instructions(root=None):
+    """Load layered AGENTS instructions from the workspace and its parents."""
+    workspace = Path(root or os.getcwd()).resolve()
+    instruction_files = []
+    current = workspace
+    while True:
+        for filename in ("AGENTS.override.md", "AGENTS.md"):
+            candidate = current / filename
+            if candidate.is_file():
+                instruction_files.append(candidate)
+                break
+        if current.parent == current:
+            break
+        current = current.parent
+    chunks = []
+    total_bytes = 0
+    for path in reversed(instruction_files):
+        content = path.read_text(encoding="utf-8")
+        encoded_size = len(content.encode("utf-8"))
+        if total_bytes + encoded_size > MAX_INSTRUCTION_BYTES:
+            break
+        chunks.append(f"Instructions from {path}:\n{content.strip()}")
+        total_bytes += encoded_size
+    return "\n\n".join(chunks)
 
 class Tools():
-    def __init__(self):
+    def __init__(self, approval_callback=None, workspace_root=None, sandbox_mode=None):
         """
         Initialize the Tools class.
 
@@ -36,6 +104,33 @@ class Tools():
         """
         self.subagent_creator = SubagentCreator()
         self.subagents = {}
+        self.approval_callback = approval_callback or self._default_approval
+        self.policy = WorkspacePolicy(workspace_root, sandbox_mode)
+        self.has_mutations = False
+        self.validation_completed = False
+
+    def begin_request(self):
+        self.has_mutations = False
+        self.validation_completed = False
+
+    def _path(self, path, *, write=False):
+        try:
+            return self.policy.check_path(path, write=write)
+        except PermissionError as error:
+            raise PermissionError(str(error)) from error
+
+    @staticmethod
+    def _default_approval(action, details):
+        try:
+            answer = input(f"\nPermission required to {action}: {details}\nAllow? [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            return False
+        return answer.strip().lower() in {"y", "yes"}
+
+    def _approved(self, action, details):
+        if self.approval_callback(action, details):
+            return True
+        return f"Permission denied: {action} was not approved."
 
     def create_subagent(
         self,
@@ -74,25 +169,23 @@ class Tools():
         self.subagents[subagent.name] = subagent
         return subagent
 
-    def get_files_info(self, working_directory, directory=None):
+    def get_files_info(self, directory=None):
         """
         Get the files and their details in a directory.
 
         Inputs:
-            working_directory: The current working directory.
-            directory: A relative directory inside the working directory or
-                an absolute directory path (default: working_directory).
+            directory: A relative or absolute directory path. Defaults to the
+                process's current directory.
         Output:
             A list containing each item's name, size, directory status, and path.
-            Returns an error message if the directory is outside the working
-            directory.
+            Returns an error message if the directory cannot be read.
         """
         if directory is None:
-            directory = working_directory
-        if os.path.isabs(directory):
-            abs_directory = os.path.abspath(directory)
-        else:
-            abs_directory = os.path.abspath(os.path.join(working_directory, directory))
+            directory = os.getcwd()
+        try:
+            abs_directory = self._path(directory)
+        except PermissionError as error:
+            return f"Permission denied: {error}"
 
         if not os.path.isdir(abs_directory):
             return f"Error: directory not found: {directory}"
@@ -114,22 +207,20 @@ class Tools():
 
         return final_response
 
-    def get_file_content(self, working_directory, file_path):
+    def get_file_content(self, file_path):
         """
         Read the contents of a file.
 
         Inputs:
-            working_directory: The current working directory.
             file_path: The path of the file to read.
         Output:
             The file contents, truncated at MAX_CHARS(=10000) when necessary.
-            Returns an error message if the path is outside the working
-            directory or does not identify a file.
+            Returns an error message if the path does not identify a file.
         """
-        abs_working_directory = os.path.abspath(working_directory)
-        abs_file_path = os.path.abspath(os.path.join(working_directory, file_path))
-        if not abs_file_path.startswith(abs_working_directory):
-            return f"Error: {file_path} not in the working directory"
+        try:
+            abs_file_path = self._path(file_path)
+        except PermissionError as error:
+            return f"Permission denied: {error}"
 
         if not os.path.isfile(abs_file_path):
             return f"Error: {file_path} not an a file"
@@ -144,23 +235,24 @@ class Tools():
         except Exception as e:
             return "Exception reading this file: {e}"
 
-    def write_to_file(self, working_directory, file_path, content):
+    def write_to_file(self, file_path, content):
         """
         Write content to a file.
 
         Inputs:
-            working_directory: The current working directory.
             file_path: The path of the file to write.
             content: The text to write to the file.
         Output:
             A success message containing the file path and character count.
-            Returns an error message if the path is outside the working
-            directory or the file cannot be written.
+            Returns an error message if the file cannot be written.
         """
-        abs_working_directory = os.path.abspath(working_directory)
-        abs_file_path = os.path.abspath(os.path.join(working_directory, file_path))
-        if not abs_file_path.startswith(abs_working_directory):
-            return f"Error: {file_path} not in the working directory"
+        try:
+            abs_file_path = self._path(file_path, write=True)
+        except PermissionError as error:
+            return f"Permission denied: {error}"
+        approval = self._approved("write to a file", abs_file_path)
+        if approval is not True:
+            return approval
 
         if not os.path.isfile(abs_file_path):
             parent_dir = os.path.dirname(abs_file_path)
@@ -173,7 +265,8 @@ class Tools():
         try:    
             with open(abs_file_path, "w") as file:
                 file.write(content)
-                return f"Successfully wrote to {file_path} ({len(content)}) characters."
+            self.has_mutations = True
+            return f"Successfully wrote to {file_path} ({len(content)}) characters."
         except Exception as e:
                 return f"Exception while writing {file_path}: {e}"
 
@@ -192,25 +285,102 @@ class Tools():
             Returns an exception message if command execution fails.
         """
         try:
-            response = subprocess.run(command.split(), text=True, capture_output=True)
+            self.policy.check_command(command)
+        except PermissionError as error:
+            return f"Permission denied: {error}"
+        approval = self._approved("execute a shell command", command)
+        if approval is not True:
+            return approval
+        try:
+            response = subprocess.run(
+                command,
+                shell=True,
+                cwd=self.policy.root,
+                text=True,
+                capture_output=True,
+                timeout=120,
+            )
 
             output_string =  f"STDOUT:{response.stdout}\nSTDERR:{response.stderr}"
             if response.returncode != 0:
                 output_string += f"Process exited with code: {response.returncode}"
             if response.stdout == "" and response.stderr == "":
                 output_string = "No output produced"
-            return output_string
-        except Exception as e:
-            return f"Exception occured while processing {command}"
+            return output_string[:MAX_COMMAND_OUTPUT_CHARS]
+        except subprocess.TimeoutExpired:
+            return f"Error: command timed out after 120 seconds: {command}"
+        except OSError as error:
+            return f"Error executing command {command}: {error}"
 
-    def run_python_files(self, working_directory:str, file_path:str, args=[]):
+    def apply_patch(self, patch):
+        """Validate and apply a unified Git patch after explicit approval."""
+        if not isinstance(patch, str) or not patch.strip():
+            return "Error: patch must be a non-empty string"
+        if self.policy.mode == "read_only":
+            return "Permission denied: workspace is read-only."
+        approval = self._approved("apply a patch", patch[:500])
+        if approval is not True:
+            return approval
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".patch", delete=False
+            ) as patch_file:
+                patch_file.write(patch)
+                patch_path = patch_file.name
+            response = subprocess.run(
+                ["git", "apply", "--whitespace=nowarn", patch_path],
+                cwd=self.policy.root,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            if response.returncode != 0:
+                return f"Error applying patch: {response.stderr.strip()}"
+            self.has_mutations = True
+            return "Patch applied successfully."
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return f"Error applying patch: {error}"
+        finally:
+            if "patch_path" in locals():
+                try:
+                    os.unlink(patch_path)
+                except OSError:
+                    pass
+
+    def git_status(self):
+        return self._git_command(["status", "--short"])
+
+    def git_diff(self):
+        return self._git_command(["diff", "--", "."])
+
+    def _git_command(self, arguments):
+        try:
+            response = subprocess.run(
+                ["git", *arguments],
+                cwd=self.policy.root,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return f"Error running git: {error}"
+        if response.returncode != 0:
+            return f"Error running git: {response.stderr.strip()}"
+        return (response.stdout or "No changes.")[:MAX_COMMAND_OUTPUT_CHARS]
+
+    def run_validation(self, command):
+        """Run a project validation command and record that validation occurred."""
+        result = self.command_excecutor(command)
+        self.validation_completed = not result.startswith(("Error:", "Permission denied:"))
+        return result
+
+    def run_python_files(self, file_path: str, args=None):
         """
         Run a Python file.
 
         Inputs:
-            working_directory: The current working directory.
             file_path: The path of the Python file to run.
-            args: Any arguments to pass to the Python script (default=[]).
+            args: Any arguments to pass to the Python script.
         Output:
             STDOUT: Standard output from the file execution.
             STDERR: Standard error from the file execution.
@@ -220,23 +390,27 @@ class Tools():
             fails.
         """
         
-        abs_working_directory = os.path.abspath(working_directory)
-        abs_file_path = os.path.abspath(os.path.join(working_directory, file_path))
-        if not abs_file_path.startswith(abs_working_directory):
-            return f"Error: {file_path} not in the working directory"
+        args = [] if args is None else args
+        try:
+            abs_file_path = self._path(file_path)
+        except PermissionError as error:
+            return f"Permission denied: {error}"
         if not os.path.isfile(abs_file_path):
             return f"Error: {file_path} is not a file"
         if not file_path.endswith(".py"):
             return f"Error: {file_path} is not a python file"
+        approval = self._approved("run a Python file", abs_file_path)
+        if approval is not True:
+            return approval
 
         try:
             if args == []:
                 response = subprocess.run(
-            ["python", abs_file_path], text=True, capture_output=True, timeout=30, cwd=abs_working_directory
+            ["python", abs_file_path], text=True, capture_output=True, timeout=30
         )
             else:
                 response = subprocess.run(
-                            ["python", abs_file_path] + args, text=True, capture_output=True, timeout=30, cwd=abs_working_directory
+                            ["python", abs_file_path] + args, text=True, capture_output=True, timeout=30
                         )
 
             output_string =  f"STDOUT:{response.stdout}\nSTDERR:{response.stderr}"
@@ -410,6 +584,9 @@ class Tools():
                 "Provide its executable name or full path."
             )
 
+        approval = self._approved("open an application", application)
+        if approval is not True:
+            return approval
         try:
             process = subprocess.Popen(
                 [executable, *args],
@@ -495,6 +672,9 @@ class Tools():
             return "Error: close_application is supported on Windows only"
 
         process_name = process_name.strip()
+        approval = self._approved("close an application", process_name)
+        if approval is not True:
+            return approval
         if any(character in process_name for character in ('"', "/", "\\", ";")):
             return "Error: process_name must be an executable name"
 

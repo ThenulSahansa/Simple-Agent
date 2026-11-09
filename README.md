@@ -1,6 +1,6 @@
 # Simple Agent
 
-OpenAgent is a terminal-based AI coding assistant powered by the Groq API. It can inspect and edit files in the current working directory, run Python files and shell commands, search the web, read web pages, and manage desktop applications.
+OpenAgent is a terminal-based AI coding assistant powered by the Groq API. It can inspect and edit local files, run Python files and shell commands, search the web, read web pages, and manage desktop applications.
 
 ## Features
 
@@ -13,6 +13,9 @@ OpenAgent is a terminal-based AI coding assistant powered by the Groq API. It ca
 - Configurable tool-call and response-token limits in `agent.py`
 - Reusable specialist subagents through `subagent_creator.py`
 - Pre-execution plans saved under a request-specific `Brain` folder
+- Layered `AGENTS.md` project instructions
+- Workspace sandbox modes, Git status/diff tools, and unified patch editing
+- Required post-change validation through `run_validation`
 - Animated OpenAgent startup splash with EMO-like display eyes, Matrix-style name reveal, and wink
 
 ## Requirements
@@ -77,7 +80,28 @@ python agent.py
 
 Enter requests at the prompt. Type `exit` or `quit` to end the session.
 
-The agent receives the current working directory as context, so file paths in requests should normally be relative to the directory where `agent.py` is started.
+Relative file paths are resolved from the directory where `agent.py` is started. Absolute paths may also be used.
+
+OpenAgent asks for explicit permission before writing files, running shell
+commands or Python files, and opening or closing desktop applications. Declining
+or providing no answer prevents the action.
+
+Workspace access is controlled by `OPENAGENT_SANDBOX`:
+
+```powershell
+$env:OPENAGENT_SANDBOX = "workspace_write" # read_only, workspace_write, full_access
+python agent.py
+```
+
+The default `workspace_write` mode limits file operations to the current
+workspace and blocks common destructive shell commands. `read_only` prevents
+writes, while `full_access` permits operations outside the workspace.
+
+The agent loads `AGENTS.override.md` or `AGENTS.md` from the workspace and its
+parent directories, from general to specific. Use these files for repository
+rules such as test commands, formatting requirements, and architectural
+constraints. After a file change, the agent requires a `run_validation` tool
+call before it accepts a final response.
 
 Before executing tools, the agent creates a Markdown plan based on the
 `MAX_TOOL_ROUNDS` budget, available tools, and recommended subagent count. The
@@ -95,7 +119,11 @@ limits.
 | `get_files_info` | List files and directories |
 | `get_file_content` | Read a file |
 | `write_to_file` | Create or overwrite a file |
+| `apply_patch` | Apply an approved unified Git patch |
 | `command_excecutor` | Run a shell command |
+| `run_validation` | Run tests, lint, or build validation |
+| `git_status` | Show changed files |
+| `git_diff` | Show the unstaged diff |
 | `run_python_files` | Run a Python file with optional arguments |
 | `search_tool` | Search DuckDuckGo |
 | `url_reader` | Read an HTTP or HTTPS page |
