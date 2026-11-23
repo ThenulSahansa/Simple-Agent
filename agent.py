@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from textwrap import dedent
 from datetime import datetime
 from groq import BadRequestError, Groq, RateLimitError
 import dotenv
@@ -405,16 +406,21 @@ def is_tool_validation_error(error):
 
 def startup_splash():
     """Display the static OpenAgent banner at the start of the session."""
+   banner = dedent(
+       r"""
+                _______  _______  _______  _        _______  _______  _______  _       _________
+       (  ___  )(  ____ )(  ____ \( (    /|(  ___  )(  ____ \(  ____ \( (    /|\__   __/
+       | (   ) || (    )|| (    \/|  \  ( || (   ) || (    \/|  (    \/|  \  ( |   ) (
+       | |   | || (____)|| (__    |   \ | || (___) || |      | (__    |   \ | |   | |
+       | |   | ||  _____)|  __)   | (\ \) ||  ___  || | ____ |  __)   | (\ \) |   | |
+       | |   | || (      | (      | | \   || (   ) || | \_  )| (      | | \   |   | |
+       | (___) || )      | (____/\| )  \  || )   ( || (___) || (____/\| )  \  |   | |
+       (_______)|/       (_______/|/    )_)|/     \|(_______)(_______/|/    )_)   )_(
+       """
+   ).strip("\n")
+
     console.print(
-        "[bold bright_cyan]"
-        "   ____                  _                    _   \n"
-        "  / __ \\ _ __   ___ _ __ | |_  __ _  __ _  ___| |_ \n"
-        " | |  | | '_ \\ / _ \\ '_ \\| __|/ _` |/ _` |/ _ \\ __|\n"
-        " | |__| | |_) |  __/ | | | |_| (_| | (_| |  __/ |_ \n"
-        "  \\____/| .__/ \\___|_| |_|\\__|\\__,_|\\__, |\\___|\\__|\n"
-        "        | |                          __/ |         \n"
-        "        |_|                         |___/          "
-        "[/]\n"
+       f"[bold bright_cyan]{banner}[/]\n"
         f"[bold bright_white]{AGENT_NAME}[/]\n"
         f"[italic bright_magenta]{AGENT_TAGLINE}[/]\n"
     )
